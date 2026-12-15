@@ -1,4 +1,5 @@
 import { NodeStats } from './types/node-stats';
+import { SignalSummary } from './types/block-signal';
 
 export interface EnrichedNodeStats extends NodeStats {
   total_stake: number | null;
@@ -58,11 +59,113 @@ function formatPercent(pct: number | null): string {
   return (pct * 100).toFixed(2) + '%';
 }
 
+function escapeHtml(str: string): string {
+  return str.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
+}
+
+/**
+ * The "Block Producer Signals" section: what each producer seen on the tracked
+ * node's best chain proposes as the next protocol version. It is independent of
+ * the commit-based upgrade status above — a producer appears here only by
+ * producing blocks, whether or not any of its nodes report stats — so it gets its
+ * own cards and table rather than a column in the node table.
+ */
+export function renderSignalSection(summary: SignalSummary): string {
+  const expected = summary.expected_version;
+  const seen = summary.producers.length;
+  const hasStake = summary.producers.some((p) => p.percent_total_stake !== null);
+  const window = summary.lowest_height === null
+    ? 'no blocks yet'
+    : `${summary.blocks_seen.toLocaleString()} blocks, heights ${summary.lowest_height.toLocaleString()}&ndash;${(summary.highest_height as number).toLocaleString()}`;
+  const lastPoll = summary.last_poll
+    ? `last poll ${new Date(summary.last_poll).toISOString().replace('T', ' ').slice(0, 19)} UTC`
+    : 'not polled yet';
+
+  const rows = summary.producers.map((p) => {
+    const version = p.latest_proposed_version;
+    let badge: string;
+    if (p.signals_expected === true) badge = '<span class="badge badge-success">Signals upgrade</span>';
+    else if (p.signals_expected === false) badge = '<span class="badge badge-danger">Not signalling</span>';
+    else badge = version ? '<span class="badge badge-neutral">Signalling</span>' : '<span class="badge badge-neutral">No signal</span>';
+    const key = escapeHtml(p.creator_public_key);
+    return `
+      <tr>
+        <td>${badge}</td>
+        <td class="mono">
+          <span class="copyable" data-full="${key}" title="${key}">
+            ${truncateMiddle(key, 8, 6)}
+            <button class="copy-btn" onclick="copyToClipboard('${key}', this)">
+              <span class="material-icons-outlined">content_copy</span>
+            </button>
+          </span>
+        </td>
+        <td class="mono">${version ? escapeHtml(version) : '-'}</td>
+        <td class="mono">${formatPercent(p.percent_total_active_stake)}</td>
+        <td class="mono">${formatPercent(p.percent_total_stake)}</td>
+        <td class="mono">${p.blocks_seen}</td>
+        <td class="mono">${p.latest_block_height.toLocaleString()}</td>
+        <td class="timestamp"><span class="date">${p.latest_block_time.slice(0, 10)}</span><span class="time">${p.latest_block_time.slice(11, 19)} UTC</span></td>
+      </tr>`;
+  }).join('');
+
+  const stakeCell = (v: number) => (expected && hasStake ? `${(v * 100).toFixed(2)}%` : '&mdash;');
+
+  return `
+    <section class="signals-section">
+      <div class="signals-header">
+        <div class="adoption-title">
+          <span class="material-icons-outlined">campaign</span>
+          <h2>Block Producer Signals</h2>
+        </div>
+        <div class="signals-meta">Proposed protocol version on produced blocks &middot; ${window} &middot; ${lastPoll}</div>
+      </div>
+      <div class="signals-cards">
+        <div class="stat-card primary">
+          <div class="label">Expected Version</div>
+          <div class="value">${expected ? escapeHtml(expected) : '&mdash;'}</div>
+        </div>
+        <div class="stat-card success">
+          <div class="label">Producers Signalling It</div>
+          <div class="value">${expected ? `${summary.producers_signaling_expected} / ${seen}` : '&mdash;'}</div>
+        </div>
+        <div class="stat-card success">
+          <div class="label">Active Stake Signalling</div>
+          <div class="value">${stakeCell(summary.active_stake_signaling_expected)}</div>
+        </div>
+        <div class="stat-card muted">
+          <div class="label">Total Stake Signalling</div>
+          <div class="value">${stakeCell(summary.total_stake_signaling_expected)}</div>
+        </div>
+      </div>
+      ${expected ? '' : '<div class="adoption-note">EXPECTED_PROTOCOL_VERSION is not set, so producers are listed with what they signal but none is counted as signalling the upgrade.</div>'}
+      <div class="table-wrapper">
+        <table class="signals-table">
+          <thead>
+            <tr>
+              <th>Signal</th>
+              <th>Block Producer Key</th>
+              <th>Proposed Version</th>
+              <th>Active Stake %</th>
+              <th>Total Stake %</th>
+              <th>Blocks Seen</th>
+              <th>Latest Block</th>
+              <th>Latest Block Time</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows || '<tr><td colspan="8" class="signals-empty">No blocks seen yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </section>`;
+}
+
 export function renderDashboard(
   rows: BlockProducerRow[],
   releasePercentage: number,
   stakeStats: StakeStats,
-  includeNonBp: boolean = false
+  includeNonBp: boolean = false,
+  signals: SignalSummary | null = null
 ): string {
   // With non-BP nodes admitted the rows are no longer one-per-block-producer, so
   // the count labels have to say "Nodes" or they misdescribe what they total.
@@ -955,6 +1058,48 @@ export function renderDashboard(
       color: var(--danger);
     }
 
+    .badge-neutral {
+      background: rgba(148, 163, 184, 0.1);
+      color: var(--text-muted);
+    }
+
+    .signals-section {
+      margin-top: 40px;
+    }
+
+    .signals-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+
+    .signals-meta {
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .signals-cards {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 20px;
+    }
+
+    .signals-empty {
+      text-align: center;
+      color: var(--text-muted);
+    }
+
+    @media (max-width: 1024px) {
+      .signals-cards { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    @media (max-width: 640px) {
+      .signals-cards { grid-template-columns: 1fr; }
+    }
+
     .badge::before {
       content: '';
       width: 6px;
@@ -1246,6 +1391,7 @@ export function renderDashboard(
         </tbody>
       </table>
     </div>
+    ${signals ? renderSignalSection(signals) : ''}
   </div>
 
   <script>

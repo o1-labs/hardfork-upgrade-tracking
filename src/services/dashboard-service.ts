@@ -2,6 +2,7 @@ import { statsService } from './stats-service';
 import { blockProducerService } from './block-producer-service';
 import { groupByBlockProducer, computeStakeStats } from './block-producer-rows';
 import { renderDashboard, EnrichedNodeStats } from '../templates';
+import { signalService } from './signal-service';
 
 export const dashboardService = {
   async render(releasePercentage: number, includeNonBp: boolean = false): Promise<string> {
@@ -32,6 +33,9 @@ export const dashboardService = {
     const rows = groupByBlockProducer(enrichedStats, includeNonBp);
     const stakeStats = computeStakeStats(rows, lastSync);
 
-    return renderDashboard(rows, releasePercentage, stakeStats, includeNonBp);
+    // Producer signalling is an independent view, present only when configured.
+    const signals = signalService.enabled() ? await signalService.getSummary() : null;
+
+    return renderDashboard(rows, releasePercentage, stakeStats, includeNonBp, signals);
   },
 };

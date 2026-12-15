@@ -55,3 +55,21 @@ model ValidCommit {
 
   @@map("valid_commits")
 }
+
+/// One block seen on a tracked node's best chain, with the protocol version its
+/// producer signalled. Filled by the signal poller (SIGNAL_GRAPHQL_URL); a row
+/// per block, keyed by state hash, so repeated polls of the same frontier are
+/// idempotent and history builds up beyond the node's ~k-block window.
+model BlockSignal {
+  id                Int      @id @default(autoincrement())
+  stateHash         String   @unique @map("state_hash")
+  blockHeight       Int      @map("block_height")
+  creatorPublicKey  String   @map("creator_public_key")
+  currentVersion    String   @map("current_version")
+  proposedVersion   String?  @map("proposed_version")
+  blockTime         DateTime @map("block_time")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  @@index([creatorPublicKey])
+  @@map("block_signals")
+}
