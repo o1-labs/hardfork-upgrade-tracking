@@ -377,3 +377,59 @@ describe('Template helpers', () => {
     });
   });
 });
+
+describe('renderDashboard escapes node-report values', () => {
+  const PAYLOAD = `x"><img src=x onerror="window.__xss=1">'`;
+
+  function renderMalicious(): string {
+    return renderDashboard(
+      [bpRow({ peer_id: `peer${PAYLOAD}`, block_producer_public_key: `B62q${PAYLOAD}`, commits: [`c0ffee${PAYLOAD}`, 'deadbeef'] })],
+      80,
+      emptyStakeStats
+    );
+  }
+
+  it('never emits the raw markup from peer_id, BP key or commits', () => {
+    const html = renderMalicious();
+
+    expect(html).not.toContain('<img src=x');
+    expect(html).not.toContain('onerror="');
+    expect(html).toContain('&lt;img src=x onerror=&quot;window.__xss=1&quot;&gt;&#39;');
+  });
+
+  it('keeps the values intact, escaped, in the data attributes', () => {
+    const html = renderMalicious();
+    const esc = 'x&quot;&gt;&lt;img src=x onerror=&quot;window.__xss=1&quot;&gt;&#39;';
+
+    expect(html).toContain(`data-peer_id="peer${esc}"`);
+    expect(html).toContain(`data-bp_key="B62q${esc}"`);
+    expect(html).toContain(`data-commit="c0ffee${esc}, deadbeef"`);
+  });
+
+  it('reads copy values from data-copy instead of JS string literals', () => {
+    const html = renderMalicious();
+
+    expect(html).not.toMatch(/copyToClipboard\('/);
+    const handlers = html.match(/onclick="[^"]*"/g) ?? [];
+    expect(handlers.length).toBeGreaterThan(0);
+    for (const h of handlers) {
+      expect(['onclick="copyToClipboard(this.dataset.copy, this)"', 'onclick="exportToCSV()"']).toContain(h);
+    }
+    // One data-copy per copy button: BP key, commits, peer id.
+    expect((html.match(/data-copy="/g) || []).length).toBe(3);
+  });
+
+  it('emits client script that still parses', () => {
+    const html = renderMalicious();
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+    expect(scripts.length).toBeGreaterThan(0);
+    for (const s of scripts) {
+      expect(() => new Function(s)).not.toThrow();
+    }
+  });
+
+  it('builds the commit tooltip without innerHTML', () => {
+    const html = renderMalicious();
+    expect(html).not.toContain('commitTooltip.innerHTML');
+  });
+});

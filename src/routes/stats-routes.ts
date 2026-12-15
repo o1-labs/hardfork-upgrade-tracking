@@ -1,27 +1,38 @@
 import { Router } from 'express';
 import { statsService } from '../services/stats-service';
-import { NodeStats } from '../types/node-stats';
+import { validateNodeStats } from '../utils/validate-node-stats';
 
 const router = Router();
 
 router.post('/stats', async (req, res) => {
-  try {
-    let stats: NodeStats;
+  let payload: unknown;
 
-    // Check if this is a Pub/Sub push message
-    if (req.body.message?.data) {
-      // Pub/Sub wraps the message: { message: { data: "base64-encoded" } }
-      const decoded = Buffer.from(req.body.message.data, 'base64').toString('utf-8');
+  // Check if this is a Pub/Sub push message
+  if (req.body?.message?.data) {
+    // Pub/Sub wraps the message: { message: { data: "base64-encoded" } }
+    try {
+      const decoded = Buffer.from(String(req.body.message.data), 'base64').toString('utf-8');
       const parsed = JSON.parse(decoded);
       // The Cloud Function preserves original payload which has { data: {...} }
-      stats = parsed.data ?? parsed;
-      console.log('Received Pub/Sub push message, decoded stats:', JSON.stringify(stats, null, 2));
-    } else {
-      // Direct POST from Mina nodes: { data: {...} } or {...}
-      stats = req.body.data ?? req.body;
-      console.log('Received direct stats submission:', JSON.stringify(stats, null, 2));
+      payload = parsed?.data ?? parsed;
+    } catch {
+      res.status(400).json({ success: false, error: 'Invalid Pub/Sub message data' });
+      return;
     }
+  } else {
+    // Direct POST from Mina nodes: { data: {...} } or {...}
+    payload = req.body?.data ?? req.body;
+  }
 
+  const result = validateNodeStats(payload);
+  if (!result.ok) {
+    res.status(400).json({ success: false, error: 'Invalid stats', details: result.errors });
+    return;
+  }
+  const stats = result.stats;
+  console.log('Received stats submission:', JSON.stringify(stats, null, 2));
+
+  try {
     await statsService.submitStats(stats);
     res.json({ success: true });
   } catch (error) {
