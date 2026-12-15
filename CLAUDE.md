@@ -17,7 +17,7 @@ Live: https://devnet-status.gcp.o1test.net/
 - The entire dashboard page (HTML + CSS + client JS) is one big template string in
   **`src/templates.ts`** (`renderDashboard`). There's no separate asset pipeline.
 - Prisma models (`prisma/schema.prisma`): `NodeStats` (one row per `peer_id`),
-  `BlockProducer`, `ValidCommit`, `SyncMetadata`. Prisma client is generated into
+  `BlockProducer`, `ValidCommit`, `SyncMetadata`, `BlockSignal`. Prisma client is generated into
   `src/generated/prisma` (gitignored-ish; do not hand-edit).
 
 ## Domain rules you must keep in mind
@@ -59,6 +59,19 @@ Live: https://devnet-status.gcp.o1test.net/
 - **Summary cards count block producers, not node records** ("… Block Producers")
   — unless `SHOW_NON_BP_NODES` is on, where they count rows and the noun becomes
   "Nodes" (`countNoun` in `renderDashboard`).
+- **Block producer signals** are a second, independent upgrade signal, on only
+  when `SIGNAL_GRAPHQL_URL` is set (`src/services/signal-service.ts`). A poller
+  reads `proposedProtocolVersion` from a public node's `bestChain` and stores one
+  `BlockSignal` row per block; `summarizeSignals` (`src/utils/protocol-signals.ts`)
+  takes each creator's signal from its **highest** block and joins stake by
+  creator key. They never change the commit-based `upgraded` flag.
+- **Dashboard views** (only with signals on; `?view=`, default `DEFAULT_VIEW`,
+  `src/utils/view-mode.ts`): `signals` (`renderSignalsMain`), `reports` (the
+  original node-report markup and script, kept verbatim and only wrapped in a
+  view conditional) and `both` (`renderBothMain`, rows from `combineRows` in
+  `src/services/combined-rows.ts`, joined on BP key; a source with nothing on a
+  producer is `none`, never read as "not upgraded"). Signal views share
+  `renderViewScript`. Escape every network-sourced value with `escapeHtml`.
 - **Responsive:** `≤1024px` collapses the 5-col dashboard grid to 2; `≤640px` is a
   single column and **hides the header stats** (they duplicate the cards below).
 

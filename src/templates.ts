@@ -1,4 +1,7 @@
 import { NodeStats } from './types/node-stats';
+import { ProducerSignal, SignalSummary } from './types/block-signal';
+import { DashboardView, DASHBOARD_VIEWS } from './utils/view-mode';
+import { Agreement, AgreementBucket, CombinedRow, summarizeAgreement } from './services/combined-rows';
 import { escapeHtml } from './utils/escape-html';
 
 export interface EnrichedNodeStats extends NodeStats {
@@ -59,12 +62,478 @@ function formatPercent(pct: number | null): string {
   return (pct * 100).toFixed(2) + '%';
 }
 
+/**
+ * What the dashboard needs to render the signal-based views. Present only when
+ * signal tracking is on (SIGNAL_GRAPHQL_URL); without it the dashboard is the
+ * node-report page alone, exactly as before the views existed.
+ */
+export interface SignalViewData {
+  view: DashboardView;
+  summary: SignalSummary;
+  combined: CombinedRow[];
+  validCommitCount: number;
+  /** Host of the node the signals are read from, shown as the source. */
+  source: string | null;
+}
+
+const VIEW_LABELS: Record<DashboardView, string> = {
+  signals: 'Block Producer Signals',
+  reports: 'Node Reports',
+  both: 'Both',
+};
+
+function renderViewSwitcher(view: DashboardView): string {
+  const links = DASHBOARD_VIEWS.map(
+    (v) => `<a href="?view=${v}" class="${v === view ? 'active' : ''}"${v === view ? ' aria-current="page"' : ''}>${VIEW_LABELS[v]}</a>`
+  ).join('');
+  return `<nav class="view-switch" aria-label="Dashboard view">${links}</nav>`;
+}
+
+function percentOrDash(fraction: number, show: boolean): string {
+  return show ? `${(fraction * 100).toFixed(2)}%` : '&mdash;';
+}
+
+function adoptionBar(fraction: number, show: boolean, releasePercentage: number): string {
+  return `
+          <div class="adoption-bar">
+            <div class="adoption-bar-fill" style="width: ${show ? (fraction * 100).toFixed(2) : '0'}%"></div>
+            <div class="release-marker" style="left: ${releasePercentage}%" data-percentage="${releasePercentage}%"></div>
+          </div>`;
+}
+
+function statCard(tone: string, icon: string, label: string, value: string, subvalue: string = ''): string {
+  return `
+        <div class="stat-card ${tone}">
+          <div class="icon"><span class="material-icons-outlined">${icon}</span></div>
+          <div class="label">${label}</div>
+          <div class="value">${value}</div>
+          ${subvalue ? `<div class="subvalue">${subvalue}</div>` : ''}
+        </div>`;
+}
+
+function headerStat(label: string, value: string, tone: string): string {
+  return `
+        <div class="header-stat">
+          <div class="label">${label}</div>
+          <div class="value ${tone}">${value}</div>
+        </div>`;
+}
+
+function filterChips(options: [string, string][]): string {
+  return options
+    .map(([value, label], i) => `<button type="button" class="chip${i === 0 ? ' active' : ''}" data-filter="${value}">${label}</button>`)
+    .join('');
+}
+
+function sortableHeader(key: string, label: string): string {
+  return `<th data-sort="${key}">${label}<span class="sort-icon material-icons-outlined">unfold_more</span></th>`;
+}
+
+function copyableKey(key: string): string {
+  const k = escapeHtml(key);
+  return `
+          <span class="copyable" data-full="${k}" title="${k}">
+            ${truncateMiddle(k, 8, 6)}
+            <button class="copy-btn" onclick="copyToClipboard('${k}', this)">
+              <span class="material-icons-outlined">content_copy</span>
+            </button>
+          </span>`;
+}
+
+function windowText(summary: SignalSummary, source: string | null): string {
+  const from = source ? ` from ${escapeHtml(source)}` : '';
+  const range = summary.lowest_height === null
+    ? 'no blocks seen yet'
+    : `${summary.blocks_seen.toLocaleString()} blocks seen, heights ${summary.lowest_height.toLocaleString()}&ndash;${(summary.highest_height as number).toLocaleString()}`;
+  const poll = summary.last_poll
+    ? `last poll ${new Date(summary.last_poll).toISOString().replace('T', ' ').slice(0, 19)} UTC`
+    : 'not polled yet';
+  return `Proposed protocol version on blocks each producer made, read${from} &middot; ${range} &middot; ${poll}`;
+}
+
+function signalBadge(p: ProducerSignal | null): string {
+  if (!p) return '<span class="badge badge-neutral">No blocks seen</span>';
+  const v = p.latest_proposed_version ? escapeHtml(p.latest_proposed_version) : null;
+  if (p.signals_expected === true) return `<span class="badge badge-success">Signals ${v}</span>`;
+  if (p.signals_expected === false) return `<span class="badge badge-danger">${v ? `Signals ${v}` : 'No signal'}</span>`;
+  return `<span class="badge badge-neutral">${v ? `Signals ${v}` : 'No signal'}</span>`;
+}
+
+function signalHasStake(summary: SignalSummary): boolean {
+  return !!summary.expected_version && summary.producers.some((p) => p.percent_total_stake !== null);
+}
+
+function renderSignalHeaderStats(data: SignalViewData, stakeStats: StakeStats, hasBpRows: boolean): string {
+  const s = data.summary;
+  if (data.view === 'both') {
+    const agree = data.combined.filter((r) => r.agreement === 'both').length;
+    return `
+      <div class="header-stats">
+        ${headerStat('Active Stake Signalling', percentOrDash(s.active_stake_signaling_expected, signalHasStake(s)), 'success')}
+        ${headerStat('Active Stake Reported Upgraded', percentOrDash(stakeStats.upgradedActiveStakePercent, hasBpRows), 'success')}
+        ${headerStat('Upgraded by Both', String(agree), 'success')}
+        ${headerStat('Block Producers', String(data.combined.length), 'primary')}
+      </div>`;
+  }
+  const seen = s.producers.length;
+  return `
+      <div class="header-stats">
+        ${headerStat('Active Stake Signalling', percentOrDash(s.active_stake_signaling_expected, signalHasStake(s)), 'success')}
+        ${headerStat('Signalling', s.expected_version ? String(s.producers_signaling_expected) : '&mdash;', 'success')}
+        ${headerStat('Not Signalling', s.expected_version ? String(seen - s.producers_signaling_expected) : '&mdash;', 'danger')}
+        ${headerStat('Producers Seen', String(seen), 'primary')}
+      </div>`;
+}
+
+/** Main area of the "Block Producer Signals" view: on-chain signals lead. */
+function renderSignalsMain(data: SignalViewData, releasePercentage: number): string {
+  const s = data.summary;
+  const expected = s.expected_version ? escapeHtml(s.expected_version) : null;
+  const hasStake = signalHasStake(s);
+  const seen = s.producers.length;
+  const notSignalling = seen - s.producers_signaling_expected;
+
+  const rows = s.producers.map((p) => {
+    const filter = p.signals_expected === true ? 'signalling' : 'not';
+    const version = p.latest_proposed_version ? escapeHtml(p.latest_proposed_version) : '';
+    return `
+      <tr data-filter="${filter}"
+          data-search="${escapeHtml(p.creator_public_key.toLowerCase())} ${version}"
+          data-status="${p.signals_expected === true ? 1 : 0}"
+          data-bp_key="${escapeHtml(p.creator_public_key)}"
+          data-version="${version}"
+          data-active_stake_pct="${p.percent_total_active_stake ?? -1}"
+          data-total_stake_pct="${p.percent_total_stake ?? -1}"
+          data-blocks="${p.blocks_seen}"
+          data-height="${p.latest_block_height}"
+          data-time="${new Date(p.latest_block_time).getTime()}">
+        <td>${signalBadge(p)}</td>
+        <td class="mono">${copyableKey(p.creator_public_key)}</td>
+        <td class="mono">${version || '-'}</td>
+        <td class="mono">${formatPercent(p.percent_total_active_stake)}</td>
+        <td class="mono">${formatPercent(p.percent_total_stake)}</td>
+        <td class="mono">${p.blocks_seen}</td>
+        <td class="mono">${p.latest_block_height.toLocaleString()}</td>
+        <td class="timestamp"><span class="date">${p.latest_block_time.slice(0, 10)}</span><span class="time">${p.latest_block_time.slice(11, 19)} UTC</span></td>
+      </tr>`;
+  }).join('');
+
+  const note = expected
+    ? windowText(s, data.source)
+    : `${windowText(s, data.source)}. EXPECTED_PROTOCOL_VERSION is not set, so producers are listed with what they signal but none is counted as signalling the upgrade.`;
+
+  return `
+    <div class="dashboard-grid">
+      <div class="chart-card">
+        <h2 class="card-title">Active Stake Signalling</h2>
+        <div class="chart-container">
+          <canvas id="viewChart"></canvas>
+        </div>
+      </div>
+
+      <div class="adoption-section">
+        <div class="adoption-content">
+          <div class="adoption-header">
+            <div class="adoption-title">
+              <span class="material-icons-outlined">campaign</span>
+              <h2>${expected ? `Active Stake Signalling ${expected}` : 'Proposed Protocol Versions'}</h2>
+            </div>
+            <div class="adoption-percentage">${percentOrDash(s.active_stake_signaling_expected, hasStake)}</div>
+          </div>
+          ${adoptionBar(s.active_stake_signaling_expected, hasStake, releasePercentage)}
+          <div class="adoption-note below-bar">${note}</div>
+        </div>
+      </div>
+
+      ${statCard('success', 'savings', 'Signalling Active Stake', percentOrDash(s.active_stake_signaling_expected, hasStake))}
+      ${statCard('muted', 'account_balance', 'Signalling Total Stake', percentOrDash(s.total_stake_signaling_expected, hasStake))}
+      ${statCard('success', 'check_circle', 'Producers Signalling', expected ? String(s.producers_signaling_expected) : '&mdash;')}
+      ${statCard('danger', 'schedule', 'Producers Not Signalling', expected ? String(notSignalling) : '&mdash;')}
+      ${statCard('primary', 'dns', 'Producers Seen', String(seen))}
+
+      <div class="controls">
+        <div class="search-wrapper">
+          <span class="material-icons-outlined">search</span>
+          <input type="text" id="view-search" placeholder="Search by public key or version...">
+        </div>
+        <div class="filter-chips">
+          ${filterChips([['all', 'All Producers'], ['signalling', 'Signalling'], ['not', 'Not Signalling']])}
+        </div>
+      </div>
+    </div>
+
+    <div class="table-wrapper">
+      <table class="view-table">
+        <thead>
+          <tr>
+            ${sortableHeader('status', 'Signal')}
+            ${sortableHeader('bp_key', 'Block Producer Key')}
+            ${sortableHeader('version', 'Proposed Version')}
+            ${sortableHeader('active_stake_pct', 'Active Stake %')}
+            ${sortableHeader('total_stake_pct', 'Total Stake %')}
+            ${sortableHeader('blocks', 'Blocks Seen')}
+            ${sortableHeader('height', 'Latest Block')}
+            ${sortableHeader('time', 'Latest Block Time')}
+          </tr>
+        </thead>
+        <tbody id="view-table">
+          ${rows || '<tr class="empty-row"><td colspan="8">No blocks seen yet.</td></tr>'}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+const AGREEMENT_BADGES: Record<Agreement, string> = {
+  both: '<span class="badge badge-success">Both</span>',
+  signal_only: '<span class="badge badge-primary">Signal only</span>',
+  report_only: '<span class="badge badge-primary">Report only</span>',
+  neither: '<span class="badge badge-neutral">Neither</span>',
+};
+
+function reportBadge(row: CombinedRow): string {
+  if (row.report_status === 'none') return '<span class="badge badge-neutral">Not reporting</span>';
+  return row.report_status === 'upgraded'
+    ? '<span class="badge badge-success">Upgraded</span>'
+    : '<span class="badge badge-danger">Not upgraded</span>';
+}
+
+/**
+ * Main area of the "Both" view: the two sources side by side, then one row per
+ * block producer saying what each source knows. The sources answer different
+ * questions — what a producer announces on-chain vs. what build a reporting node
+ * runs — and cover different producers, so this view names the gap instead of
+ * leaving two unexplained percentages to contradict each other.
+ */
+function renderBothMain(
+  data: SignalViewData,
+  stakeStats: StakeStats,
+  hasBpRows: boolean,
+  releasePercentage: number
+): string {
+  const s = data.summary;
+  const expected = s.expected_version ? escapeHtml(s.expected_version) : null;
+  const hasStake = signalHasStake(s);
+  const agreement = summarizeAgreement(data.combined);
+  const reporting = data.combined.filter((r) => r.report_status !== 'none').length;
+  const stakeSub = (b: AgreementBucket) => (hasStake ? `${(b.active_stake * 100).toFixed(2)}% active stake` : '');
+
+  const noCommitsWarning = data.validCommitCount === 0
+    ? ' <strong>No valid commits are configured, so no node report counts as upgraded yet.</strong>'
+    : '';
+
+  const rows = data.combined.map((r) => {
+    const report = r.report;
+    const commits = report ? report.commits.map((c) => escapeHtml(c.substring(0, 8))).join(', ') : '';
+    const version = r.signal?.latest_proposed_version ? escapeHtml(r.signal.latest_proposed_version) : '';
+    const lastReport = report ? new Date(report.timestamp) : null;
+    return `
+      <tr data-filter="${r.agreement}"
+          data-search="${escapeHtml(r.block_producer_public_key.toLowerCase())} ${version} ${commits.toLowerCase()}"
+          data-bp_key="${escapeHtml(r.block_producer_public_key)}"
+          data-active_stake_pct="${r.percent_total_active_stake ?? -1}"
+          data-signal="${r.signal_status === 'upgraded' ? 2 : r.signal_status === 'not_upgraded' ? 1 : 0}"
+          data-report="${r.report_status === 'upgraded' ? 2 : r.report_status === 'not_upgraded' ? 1 : 0}"
+          data-agreement="${['neither', 'report_only', 'signal_only', 'both'].indexOf(r.agreement)}"
+          data-height="${r.signal?.latest_block_height ?? -1}"
+          data-time="${lastReport ? lastReport.getTime() : -1}">
+        <td class="mono">${copyableKey(r.block_producer_public_key)}</td>
+        <td class="mono">${formatPercent(r.percent_total_active_stake)}</td>
+        <td>${signalBadge(r.signal)}</td>
+        <td>${reportBadge(r)}${commits ? `<div class="cell-sub mono">${commits}</div>` : ''}</td>
+        <td>${AGREEMENT_BADGES[r.agreement]}</td>
+        <td class="mono">${r.signal ? r.signal.latest_block_height.toLocaleString() : '-'}</td>
+        <td class="timestamp">${lastReport
+          ? `<span class="date">${lastReport.toISOString().slice(0, 10)}</span><span class="time">${lastReport.toISOString().slice(11, 19)} UTC</span>`
+          : '-'}</td>
+      </tr>`;
+  }).join('');
+
+  return `
+    <div class="compare-grid">
+      <div class="adoption-section">
+        <div class="adoption-content">
+          <div class="adoption-header">
+            <div class="adoption-title">
+              <span class="material-icons-outlined">campaign</span>
+              <h2>On-chain Signal${expected ? ` &middot; ${expected}` : ''}</h2>
+            </div>
+            <div class="adoption-percentage">${percentOrDash(s.active_stake_signaling_expected, hasStake)}</div>
+          </div>
+          ${adoptionBar(s.active_stake_signaling_expected, hasStake, releasePercentage)}
+          <div class="adoption-note below-bar">Active stake of producers whose latest block proposes ${expected ?? 'the expected version'}.
+            Covers every producer that made a block in the window: ${s.producers.length} seen.</div>
+        </div>
+      </div>
+      <div class="adoption-section">
+        <div class="adoption-content">
+          <div class="adoption-header">
+            <div class="adoption-title">
+              <span class="material-icons-outlined">dns</span>
+              <h2>Node Reports</h2>
+            </div>
+            <div class="adoption-percentage">${percentOrDash(stakeStats.upgradedActiveStakePercent, hasBpRows)}</div>
+          </div>
+          ${adoptionBar(stakeStats.upgradedActiveStakePercent, hasBpRows, releasePercentage)}
+          <div class="adoption-note below-bar">Active stake of producers whose nodes send stats to this tracker from a commit on the
+            valid-commit list (${data.validCommitCount} configured). Only producers who opted in: ${reporting} reporting.${noCommitsWarning}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="agreement-grid">
+      ${statCard('success', 'verified', 'Upgraded by Both', String(agreement.both.producers), stakeSub(agreement.both))}
+      ${statCard('primary', 'campaign', 'Signal Only', String(agreement.signal_only.producers), stakeSub(agreement.signal_only))}
+      ${statCard('primary', 'dns', 'Report Only', String(agreement.report_only.producers), stakeSub(agreement.report_only))}
+      ${statCard('danger', 'schedule', 'Neither', String(agreement.neither.producers), stakeSub(agreement.neither))}
+    </div>
+
+    <div class="view-controls">
+      <div class="search-wrapper">
+        <span class="material-icons-outlined">search</span>
+        <input type="text" id="view-search" placeholder="Search by public key, version or commit...">
+      </div>
+      <div class="filter-chips">
+        ${filterChips([['all', 'All'], ['both', 'Both'], ['signal_only', 'Signal only'], ['report_only', 'Report only'], ['neither', 'Neither']])}
+      </div>
+    </div>
+
+    <div class="table-wrapper">
+      <table class="view-table">
+        <thead>
+          <tr>
+            ${sortableHeader('bp_key', 'Block Producer Key')}
+            ${sortableHeader('active_stake_pct', 'Active Stake %')}
+            ${sortableHeader('signal', 'On-chain Signal')}
+            ${sortableHeader('report', 'Node Report')}
+            ${sortableHeader('agreement', 'Sources')}
+            ${sortableHeader('height', 'Latest Block')}
+            ${sortableHeader('time', 'Last Report')}
+          </tr>
+        </thead>
+        <tbody id="view-table">
+          ${rows || '<tr class="empty-row"><td colspan="7">No block producers seen by either source yet.</td></tr>'}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+/**
+ * Client script for the signal-based views: donut, search, filter chips,
+ * column sort and copy. The node-report view keeps its own script untouched.
+ */
+function renderViewScript(chart: { value: number; show: boolean } | null): string {
+  return `
+  <script>
+    function copyToClipboard(text, btn) {
+      navigator.clipboard.writeText(text).then(() => {
+        btn.classList.add('copied');
+        btn.querySelector('.material-icons-outlined').textContent = 'check';
+        setTimeout(() => {
+          btn.classList.remove('copied');
+          btn.querySelector('.material-icons-outlined').textContent = 'content_copy';
+        }, 2000);
+      });
+    }
+
+    // Guard on Chart too: if the CDN fails, the table's search/sort must still work.
+    const chartEl = document.getElementById('viewChart');
+    if (chartEl && typeof Chart !== 'undefined') {
+      const show = ${chart ? chart.show : false};
+      const value = ${chart ? chart.value * 100 : 0};
+      new Chart(chartEl.getContext('2d'), {
+        type: 'doughnut',
+        data: {
+          labels: show ? ['Signalling', 'Not Signalling'] : ['No stake tracked'],
+          datasets: [{
+            data: show ? [value, 100 - value] : [100],
+            backgroundColor: show ? ['#AFF4F8', '#FF603B'] : ['#2d2d4a'],
+            borderWidth: 0,
+            borderRadius: 4,
+            spacing: 4
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          cutout: '70%',
+          plugins: {
+            legend: {
+              position: 'bottom',
+              labels: { color: '#94a3b8', padding: 16, font: { family: 'Space Grotesk', size: 12 }, usePointStyle: true, pointStyle: 'circle' }
+            },
+            tooltip: {
+              callbacks: {
+                label: function(context) {
+                  if (!show) return context.label;
+                  return context.label + ': ' + context.raw.toFixed(2) + '%';
+                }
+              }
+            }
+          }
+        }
+      });
+    }
+
+    const tbody = document.getElementById('view-table');
+    const search = document.getElementById('view-search');
+    const chips = document.querySelectorAll('.filter-chips .chip');
+    let activeFilter = 'all';
+
+    function applyFilters() {
+      const term = search.value.trim().toLowerCase();
+      tbody.querySelectorAll('tr:not(.empty-row)').forEach(row => {
+        const matchesFilter = activeFilter === 'all' || row.dataset.filter === activeFilter;
+        const matchesSearch = !term || (row.dataset.search || '').includes(term);
+        row.classList.toggle('hidden', !(matchesFilter && matchesSearch));
+      });
+    }
+
+    search.addEventListener('input', applyFilters);
+    chips.forEach(chip => {
+      chip.addEventListener('click', () => {
+        chips.forEach(c => c.classList.remove('active'));
+        chip.classList.add('active');
+        activeFilter = chip.dataset.filter;
+        applyFilters();
+      });
+    });
+
+    const headers = document.querySelectorAll('.view-table th[data-sort]');
+    let sort = { column: null, direction: 'asc' };
+    headers.forEach(header => {
+      header.addEventListener('click', () => {
+        const column = header.dataset.sort;
+        sort.direction = sort.column === column && sort.direction === 'asc' ? 'desc' : 'asc';
+        sort.column = column;
+        headers.forEach(h => {
+          h.classList.remove('sorted');
+          h.querySelector('.sort-icon').textContent = 'unfold_more';
+        });
+        header.classList.add('sorted');
+        header.querySelector('.sort-icon').textContent = sort.direction === 'asc' ? 'expand_less' : 'expand_more';
+        const rows = Array.from(tbody.querySelectorAll('tr:not(.empty-row)'));
+        rows.sort((a, b) => {
+          const x = a.dataset[column] || '';
+          const y = b.dataset[column] || '';
+          const nx = Number(x), ny = Number(y);
+          const cmp = x !== '' && y !== '' && !isNaN(nx) && !isNaN(ny) ? nx - ny : x.localeCompare(y);
+          return sort.direction === 'asc' ? cmp : -cmp;
+        });
+        rows.forEach(r => tbody.appendChild(r));
+      });
+    });
+  </script>`;
+}
+
 export function renderDashboard(
   rows: BlockProducerRow[],
   releasePercentage: number,
   stakeStats: StakeStats,
-  includeNonBp: boolean = false
+  includeNonBp: boolean = false,
+  signalView: SignalViewData | null = null
 ): string {
+  // Without signal tracking there is only the node-report view.
+  const view: DashboardView = signalView ? signalView.view : 'reports';
   // With non-BP nodes admitted the rows are no longer one-per-block-producer, so
   // the count labels have to say "Nodes" or they misdescribe what they total.
   // The stake cards are unaffected — keyless rows contribute no stake.
@@ -960,6 +1429,125 @@ export function renderDashboard(
       color: var(--danger);
     }
 
+    .badge-neutral {
+      background: rgba(148, 163, 184, 0.1);
+      color: var(--text-muted);
+    }
+
+    .badge-primary {
+      background: var(--primary-light);
+      color: #a5b0f0;
+    }
+
+    /* View switch (signals / node reports / both) in the header */
+    .view-switch {
+      display: flex;
+      gap: 4px;
+      padding: 4px;
+      background: rgba(26, 26, 46, 0.7);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+
+    .view-switch a {
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-decoration: none;
+      white-space: nowrap;
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+
+    .view-switch a:hover { color: var(--text); }
+
+    .view-switch a.active {
+      background: var(--primary);
+      color: #fff;
+    }
+
+    .filter-chips {
+      grid-column: span 3;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .chip {
+      padding: 10px 16px;
+      background: rgba(26, 26, 46, 0.7);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      font-family: inherit;
+      font-size: 14px;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .chip:hover { color: var(--text); }
+
+    .chip.active {
+      border-color: var(--primary);
+      color: var(--text);
+      background: var(--primary-light);
+    }
+
+    .compare-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 20px;
+    }
+
+    .agreement-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 20px;
+      margin-top: 20px;
+    }
+
+    .view-controls {
+      display: grid;
+      grid-template-columns: 2fr 3fr;
+      gap: 20px;
+      margin-top: 20px;
+    }
+
+    /* Notes under a bar sit below the release marker's percentage label. */
+    .adoption-note.below-bar {
+      margin-top: 36px;
+    }
+
+    .view-controls .filter-chips {
+      grid-column: auto;
+    }
+
+    .cell-sub {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .empty-row td {
+      text-align: center;
+      color: var(--text-muted);
+    }
+
+    @media (max-width: 1024px) {
+      .header-content { flex-wrap: wrap; gap: 16px; }
+      .compare-grid { grid-template-columns: 1fr; }
+      .agreement-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    @media (max-width: 640px) {
+      .agreement-grid, .view-controls { grid-template-columns: 1fr; }
+      .filter-chips { grid-column: auto; }
+      .view-switch { width: 100%; }
+      .view-switch a { flex: 1; text-align: center; padding: 8px 6px; }
+    }
+
     .badge::before {
       content: '';
       width: 6px;
@@ -1104,6 +1692,8 @@ export function renderDashboard(
           <span>Hardfork Upgrade Tracker</span>
         </div>
       </div>
+      ${signalView ? renderViewSwitcher(view) : ''}
+      ${signalView && view !== 'reports' ? renderSignalHeaderStats(signalView, stakeStats, hasBpRows) : `
       <div class="header-stats">
         <div class="header-stat">
           <div class="label">Active Stake Upgraded</div>
@@ -1121,11 +1711,14 @@ export function renderDashboard(
           <div class="label">${countNoun}</div>
           <div class="value primary">${total}</div>
         </div>
-      </div>
+      </div>`}
     </div>
   </header>
 
   <div class="container">
+    ${signalView && view === 'signals' ? renderSignalsMain(signalView, releasePercentage) : ''}
+    ${signalView && view === 'both' ? renderBothMain(signalView, stakeStats, hasBpRows, releasePercentage) : ''}
+    ${view === 'reports' ? `
     <div class="dashboard-grid">
       <!-- Donut Chart -->
       <div class="chart-card">
@@ -1250,9 +1843,12 @@ export function renderDashboard(
           ${tableRows}
         </tbody>
       </table>
-    </div>
+    </div>` : ''}
   </div>
 
+  ${view !== 'reports' ? renderViewScript(view === 'signals' && signalView
+    ? { value: signalView.summary.active_stake_signaling_expected, show: signalHasStake(signalView.summary) }
+    : null) : `
   <script>
     const ctx = document.getElementById('upgradeChart').getContext('2d');
     const upgradedStake = ${stakeStats.upgradedActiveStakePercent * 100};
@@ -1501,7 +2097,7 @@ export function renderDashboard(
       a.click();
       URL.revokeObjectURL(url);
     }
-  </script>
+  </script>`}
 </body>
 </html>`;
 }

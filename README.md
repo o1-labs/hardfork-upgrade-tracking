@@ -16,6 +16,7 @@ This project provides a simple server to track the upgrade status of nodes in a 
   - [Node Stats](#node-stats)
   - [Block Producers](#block-producers)
   - [Valid Commits](#valid-commits)
+  - [Block Producer Signals](#block-producer-signals)
 - [Authentication](#5-authentication)
 - [Testing](#6-testing)
 
@@ -62,6 +63,12 @@ This project provides a simple server to track the upgrade status of nodes in a 
     longer one-per-block-producer. Stake figures are identical either way: keyless
     rows carry no stake and are excluded from the stake math, so the release-target
     gate still measures block producer stake only.
+
+    **Optional — block producer signals.** Set `SIGNAL_GRAPHQL_URL` to the GraphQL
+    endpoint of a public node running daemon 4.0.5 or newer (for example
+    `https://dev.minataur.net/graphql` or `https://minataur.net/graphql`) and the
+    server polls its best chain for the `proposedProtocolVersion` each block
+    producer puts on its blocks. See [Block Producer Signals](#block-producer-signals).
 
 4.  **Apply the database schema:**
 
@@ -307,6 +314,49 @@ curl -X POST http://localhost:3000/valid-commits \
 ```bash
 curl -X DELETE http://localhost:3000/valid-commits/abc123 \
   -H "Authorization: Bearer $CSV_UPLOAD_TOKEN"
+```
+
+### Block Producer Signals
+
+From daemon 4.0.5 a block producer can put a proposed protocol version on the
+blocks it produces (`--proposed-protocol-version`). This is a second upgrade
+signal, independent of node stats: it comes from the chain, so it covers every
+producer that makes blocks, whether or not its nodes report to this tracker.
+
+The server polls `bestChain(maxLength: 290)` on `SIGNAL_GRAPHQL_URL` and stores
+every block it sees (one row per state hash in `block_signals`), so coverage
+grows beyond the node's ~290-block frontier. A producer's signal is the
+proposed version on its **highest** block seen. Stake comes from the uploaded
+staking ledger, matched on the block creator's public key.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SIGNAL_GRAPHQL_URL` | unset (feature off) | Node GraphQL endpoint to poll |
+| `EXPECTED_PROTOCOL_VERSION` | unset | Version that counts as signalling the upgrade, e.g. `4.0.1` |
+| `SIGNAL_POLL_INTERVAL_SEC` | `300` | Poll interval; keep it well below the frontier's time span |
+| `SIGNAL_WINDOW_BLOCKS` | `7140` | How many recent blocks the summary covers (one epoch) |
+| `DEFAULT_VIEW` | `signals` | Dashboard view shown without `?view=`: `signals`, `reports` or `both` |
+
+The proposed version is carried outside the protocol state, so it is not
+covered by the proof: it is what a producer says it intends, not proof that it
+runs a given build.
+
+When enabled, the dashboard header gets a view switch (`?view=`):
+
+- **Block Producer Signals** (`signals`, default): leads with the on-chain signal,
+  i.e. active stake whose producers propose the expected version, with a
+  per-producer table.
+- **Node Reports** (`reports`): the original commit-hash dashboard, unchanged.
+- **Both** (`both`): the two sources side by side and joined per block producer,
+  each row saying whether it is upgraded by both, signal only, report only or
+  neither. The sources cover different producers (signals: anyone who produced a
+  block; reports: nodes that opted in to sending stats) and measure different
+  things, so this view is where a gap between the two percentages is explained.
+
+The summary is also available as JSON:
+
+```bash
+curl http://localhost:3000/signals
 ```
 
 ## 5. Authentication
