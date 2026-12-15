@@ -2,6 +2,7 @@ import { NodeStats } from './types/node-stats';
 import { ProducerSignal, SignalSummary } from './types/block-signal';
 import { DashboardView, DASHBOARD_VIEWS } from './utils/view-mode';
 import { Agreement, AgreementBucket, CombinedRow, summarizeAgreement } from './services/combined-rows';
+import { escapeHtml } from './utils/escape-html';
 
 export interface EnrichedNodeStats extends NodeStats {
   total_stake: number | null;
@@ -59,10 +60,6 @@ function formatStake(stake: number | null): string {
 function formatPercent(pct: number | null): string {
   if (pct === null) return '-';
   return (pct * 100).toFixed(2) + '%';
-}
-
-function escapeHtml(str: string): string {
-  return str.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
 }
 
 /**
@@ -563,14 +560,18 @@ export function renderDashboard(
 
   const tableRows = rows.map((s) => {
     const upgraded = s.upgraded;
+    // Every node-report string below is escaped before it reaches the markup:
+    // reports come from unauthenticated submitters.
     const bpKey = s.block_producer_public_key;
+    const bpKeyHtml = escapeHtml(bpKey || '');
+    const peerIdHtml = escapeHtml(s.peer_id);
     const commits = s.commits;
-    const commitsFull = commits.join(', ');
+    const commitsFull = escapeHtml(commits.join(', '));
     // Cap how many commits we render inline so a BP with many restarts doesn't
     // blow out the column width. Hover shows the full list in a tooltip, and
     // copy/export use the complete comma-separated list (via data-commit).
     const MAX_VISIBLE_COMMITS = 2;
-    const shownCommits = commits.slice(0, MAX_VISIBLE_COMMITS).map(c => c.substring(0, 8)).join(', ');
+    const shownCommits = commits.slice(0, MAX_VISIBLE_COMMITS).map(c => escapeHtml(c.substring(0, 8))).join(', ');
     const extraCommits = commits.length - MAX_VISIBLE_COMMITS;
     const commitsShort = extraCommits > 0
       ? `${shownCommits} <span class="commit-more">+${extraCommits} more</span>`
@@ -578,7 +579,7 @@ export function renderDashboard(
     return `
     <tr data-upgraded="${upgraded}"
         data-status="${upgraded ? '1' : '0'}"
-        data-bp_key="${bpKey || ''}"
+        data-bp_key="${bpKeyHtml}"
         data-total_stake="${s.total_stake ?? -1}"
         data-active_stake_pct="${s.percent_total_active_stake ?? -1}"
         data-total_stake_pct="${s.percent_total_stake ?? -1}"
@@ -588,14 +589,14 @@ export function renderDashboard(
         data-commit="${commitsFull}"
         data-block_height="${s.max_observed_block_height}"
         data-peer_count="${s.peer_count}"
-        data-peer_id="${s.peer_id}"
+        data-peer_id="${peerIdHtml}"
 >
       <td><span class="badge ${upgraded ? 'badge-success' : 'badge-danger'}">${upgraded ? 'Upgraded' : 'Not Upgraded'}</span></td>
       <td class="mono">
         ${bpKey ? `
-          <span class="copyable" data-full="${bpKey}" title="${bpKey}">
-            ${truncateMiddle(bpKey, 8, 6)}
-            <button class="copy-btn" onclick="copyToClipboard('${bpKey}', this)">
+          <span class="copyable" data-full="${bpKeyHtml}" title="${bpKeyHtml}">
+            ${escapeHtml(truncateMiddle(bpKey, 8, 6))}
+            <button class="copy-btn" data-copy="${bpKeyHtml}" onclick="copyToClipboard(this.dataset.copy, this)">
               <span class="material-icons-outlined">content_copy</span>
             </button>
           </span>
@@ -610,7 +611,7 @@ export function renderDashboard(
       <td class="mono commits-cell">
         <span class="copyable" data-commits="${commitsFull}">
           <span class="commits-text">${commitsShort}</span>
-          <button class="copy-btn" onclick="copyToClipboard('${commitsFull}', this)">
+          <button class="copy-btn" data-copy="${commitsFull}" onclick="copyToClipboard(this.dataset.copy, this)">
             <span class="material-icons-outlined">content_copy</span>
           </button>
         </span>
@@ -618,9 +619,9 @@ export function renderDashboard(
       <td class="mono">${s.max_observed_block_height.toLocaleString()}</td>
       <td class="mono">${s.peer_count}</td>
       <td class="key">
-        <span class="copyable" data-full="${s.peer_id}" title="${s.peer_id}">
-          ${truncateMiddle(s.peer_id, 8, 4)}
-          <button class="copy-btn" onclick="copyToClipboard('${s.peer_id}', this)">
+        <span class="copyable" data-full="${peerIdHtml}" title="${peerIdHtml}">
+          ${escapeHtml(truncateMiddle(s.peer_id, 8, 4))}
+          <button class="copy-btn" data-copy="${peerIdHtml}" onclick="copyToClipboard(this.dataset.copy, this)">
             <span class="material-icons-outlined">content_copy</span>
           </button>
         </span>
@@ -2025,11 +2026,21 @@ export function renderDashboard(
       const commits = ((span && span.dataset.commits) || '').split(', ').filter(Boolean);
       if (commits.length <= 1) return; // nothing hidden — no tooltip needed
       el.addEventListener('mouseenter', () => {
-        commitTooltip.innerHTML =
-          '<div class="commit-tooltip-header">' + commits.length + ' commits</div>' +
-          commits.map((c, i) =>
-            '<div class="commit-tooltip-row"><span class="commit-tooltip-idx">' + (i + 1) + '</span>' + c + '</div>'
-          ).join('');
+        // Built from DOM nodes with textContent: dataset values are decoded
+        // text, so they must never be fed back through innerHTML.
+        const header = document.createElement('div');
+        header.className = 'commit-tooltip-header';
+        header.textContent = commits.length + ' commits';
+        const rows = commits.map((c, i) => {
+          const row = document.createElement('div');
+          row.className = 'commit-tooltip-row';
+          const idx = document.createElement('span');
+          idx.className = 'commit-tooltip-idx';
+          idx.textContent = String(i + 1);
+          row.append(idx, document.createTextNode(c));
+          return row;
+        });
+        commitTooltip.replaceChildren(header, ...rows);
         commitTooltip.style.display = 'block';
         const r = el.getBoundingClientRect();
         const tw = commitTooltip.offsetWidth;
@@ -2053,21 +2064,27 @@ export function renderDashboard(
       const rows = Array.from(document.querySelectorAll('#stats-table tr:not(.hidden)'));
 
       const formatVal = (val) => val === '-1' || val === -1 ? '' : val;
+      // Report strings are submitter-controlled; keep spreadsheets from
+      // evaluating one that starts like a formula.
+      const textVal = (val) => {
+        const v = String(val ?? '');
+        return /^[=+@\\t\\r-]/.test(v) ? "'" + v : v;
+      };
 
       const csvData = rows.map(row => {
         return [
           row.dataset.status === '1' ? 'Upgraded' : 'Not Upgraded',
-          row.dataset.bp_key || '',
+          textVal(row.dataset.bp_key),
           formatVal(row.dataset.total_stake),
           formatVal(row.dataset.active_stake_pct),
           formatVal(row.dataset.total_stake_pct),
           formatVal(row.dataset.delegators),
           row.dataset.is_active === '1' ? 'Yes' : (row.dataset.is_active === '0' ? 'No' : ''),
           new Date(parseInt(row.dataset.timestamp)).toISOString(),
-          row.dataset.commit,
+          textVal(row.dataset.commit),
           row.dataset.block_height,
           row.dataset.peer_count,
-          row.dataset.peer_id
+          textVal(row.dataset.peer_id)
         ].map(val => '"' + String(val).replace(/"/g, '""') + '"').join(',');
       });
 
