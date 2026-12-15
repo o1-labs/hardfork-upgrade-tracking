@@ -15,7 +15,7 @@ const SHOW_NON_BP_NODES = envFlag(process.env.SHOW_NON_BP_NODES);
 
 router.get('/', async (req, res) => {
   try {
-    const html = await dashboardService.render(RELEASE_PERCENTAGE, SHOW_NON_BP_NODES);
+    const html = await dashboardService.render(RELEASE_PERCENTAGE, SHOW_NON_BP_NODES, req.query.view);
     res.send(html);
   } catch (error) {
     console.error('Failed to render dashboard:', error);

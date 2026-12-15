@@ -335,13 +335,25 @@ staking ledger, matched on the block creator's public key.
 | `EXPECTED_PROTOCOL_VERSION` | unset | Version that counts as signalling the upgrade, e.g. `4.0.1` |
 | `SIGNAL_POLL_INTERVAL_SEC` | `300` | Poll interval; keep it well below the frontier's time span |
 | `SIGNAL_WINDOW_BLOCKS` | `7140` | How many recent blocks the summary covers (one epoch) |
+| `DEFAULT_VIEW` | `signals` | Dashboard view shown without `?view=`: `signals`, `reports` or `both` |
 
 The proposed version is carried outside the protocol state, so it is not
 covered by the proof: it is what a producer says it intends, not proof that it
 runs a given build.
 
-When enabled, the dashboard shows a "Block Producer Signals" section and the
-summary is available as JSON:
+When enabled, the dashboard header gets a view switch (`?view=`):
+
+- **Block Producer Signals** (`signals`, default): leads with the on-chain signal,
+  i.e. active stake whose producers propose the expected version, with a
+  per-producer table.
+- **Node Reports** (`reports`): the original commit-hash dashboard, unchanged.
+- **Both** (`both`): the two sources side by side and joined per block producer,
+  each row saying whether it is upgraded by both, signal only, report only or
+  neither. The sources cover different producers (signals: anyone who produced a
+  block; reports: nodes that opted in to sending stats) and measure different
+  things, so this view is where a gap between the two percentages is explained.
+
+The summary is also available as JSON:
 
 ```bash
 curl http://localhost:3000/signals

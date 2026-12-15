@@ -1,6 +1,7 @@
 import { blockSignalRepository } from '../repositories/block-signal-repository';
 import { BEST_CHAIN_QUERY, parseBestChain, parseExpectedVersion, summarizeSignals } from '../utils/protocol-signals';
 import { SignalSummary } from '../types/block-signal';
+import { parseDefaultView } from '../utils/view-mode';
 
 /**
  * Reads what block producers signal (`proposedProtocolVersion`, daemon 4.0.5+)
@@ -12,6 +13,7 @@ import { SignalSummary } from '../types/block-signal';
  *  - EXPECTED_PROTOCOL_VERSION version that counts as "signalling the upgrade", e.g. 4.0.1
  *  - SIGNAL_POLL_INTERVAL_SEC  how often to poll (default 300)
  *  - SIGNAL_WINDOW_BLOCKS      how many recent blocks the summary covers (default 7140, one epoch)
+ *  - DEFAULT_VIEW              dashboard view without ?view=: signals (default), reports or both
  *
  * A node keeps only its last k (290) blocks, ~14 h on mainnet timing, so the
  * poll interval must stay well below that or blocks — and the producers who
@@ -22,6 +24,7 @@ export const signalConfig = {
   expectedVersion: parseExpectedVersion(process.env.EXPECTED_PROTOCOL_VERSION),
   pollIntervalSec: parseInt(process.env.SIGNAL_POLL_INTERVAL_SEC || '300', 10),
   windowBlocks: parseInt(process.env.SIGNAL_WINDOW_BLOCKS || '7140', 10),
+  defaultView: parseDefaultView(process.env.DEFAULT_VIEW),
 };
 
 const FRONTIER_LENGTH = 290;
@@ -64,6 +67,16 @@ export const signalService = {
     );
     void tick();
     setInterval(tick, signalConfig.pollIntervalSec * 1000).unref();
+  },
+
+  /** Host of the polled node, shown on the dashboard as the signal source. */
+  sourceHost(): string | null {
+    if (!signalConfig.graphqlUrl) return null;
+    try {
+      return new URL(signalConfig.graphqlUrl).host;
+    } catch {
+      return null;
+    }
   },
 
   async getSummary(): Promise<SignalSummary> {

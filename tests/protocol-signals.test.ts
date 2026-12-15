@@ -4,7 +4,10 @@ import {
   parseExpectedVersion,
   summarizeSignals,
 } from '../src/utils/protocol-signals';
-import { renderSignalSection, renderDashboard } from '../src/templates';
+import { renderDashboard, BlockProducerRow, SignalViewData } from '../src/templates';
+import { combineRows, summarizeAgreement } from '../src/services/combined-rows';
+import { resolveView, parseDefaultView } from '../src/utils/view-mode';
+import { SignalSummary } from '../src/types/block-signal';
 import { BlockSignal } from '../src/types/block-signal';
 import { BlockProducer } from '../src/types/block-producer';
 
@@ -135,40 +138,136 @@ describe('summarizeSignals', () => {
   });
 });
 
-describe('renderSignalSection', () => {
-  const producers = new Map([['B62qA', bp('B62qA', 0.3, 0.4)]]);
+const STAKE = { upgradedActiveStakePercent: 0.1, totalActiveStakePercent: 1, upgradedTotalStakePercent: 0.05, lastSync: null };
 
-  it('shows per-producer signals and the stake signalling', () => {
-    const html = renderSignalSection(
-      summarizeSignals([block(1, 'B62qA', '4.0.1'), block(2, 'B62qB', null)], producers, '4.0.1', '2026-12-14T10:00:00.000Z')
-    );
-    expect(html).toContain('Block Producer Signals');
-    expect(html).toContain('Signals upgrade');
-    expect(html).toContain('Not signalling');
-    expect(html).toContain('1 / 2');
-    expect(html).toContain('40.00%');
+function reportRow(key: string | null, upgraded: boolean, activePct: number | null = null): BlockProducerRow {
+  return {
+    block_producer_public_key: key,
+    upgraded,
+    total_stake: null,
+    num_delegators: null,
+    percent_total_stake: activePct,
+    percent_total_active_stake: activePct,
+    is_active: activePct === null ? null : true,
+    commits: ['abcdef1234567890'],
+    timestamp: '2026-12-14T10:00:00.000Z',
+    max_observed_block_height: 1,
+    peer_count: 3,
+    peer_id: `peer-${key}`,
+  };
+}
+
+function viewData(view: SignalViewData['view'], summary: SignalSummary, reports: BlockProducerRow[] = [], validCommitCount = 1): SignalViewData {
+  return { view, summary, combined: combineRows(reports, summary), validCommitCount, source: 'dev.minataur.net' };
+}
+
+describe('view selection', () => {
+  it('only offers node reports when signals are off', () => {
+    expect(resolveView('signals', 'signals', false)).toBe('reports');
+  });
+
+  it('takes ?view= when valid, else the default', () => {
+    expect(resolveView('both', 'signals', true)).toBe('both');
+    expect(resolveView('nonsense', 'signals', true)).toBe('signals');
+    expect(resolveView(undefined, 'reports', true)).toBe('reports');
+  });
+
+  it('defaults to signals and rejects a misspelled DEFAULT_VIEW', () => {
+    expect(parseDefaultView(undefined)).toBe('signals');
+    expect(parseDefaultView(' Both ')).toBe('both');
+    expect(() => parseDefaultView('signal')).toThrow(/DEFAULT_VIEW/);
+  });
+});
+
+describe('combineRows', () => {
+  const producers = new Map([['A', bp('A', 0.3, 0.4)], ['B', bp('B', 0.2, 0.25)]]);
+  const summary = summarizeSignals([block(1, 'A', '4.0.1'), block(2, 'B', null)], producers, '4.0.1', null);
+
+  it('joins both sources per producer and names who knows what', () => {
+    const rows = combineRows([reportRow('A', true, 0.4), reportRow('C', true, 0.1), reportRow(null, true)], summary);
+    const byKey = Object.fromEntries(rows.map((r) => [r.block_producer_public_key, r]));
+    expect(Object.keys(byKey).sort()).toEqual(['A', 'B', 'C']); // keyless report dropped
+    expect(byKey.A).toMatchObject({ signal_status: 'upgraded', report_status: 'upgraded', agreement: 'both' });
+    expect(byKey.B).toMatchObject({ signal_status: 'not_upgraded', report_status: 'none', agreement: 'neither' });
+    expect(byKey.C).toMatchObject({ signal_status: 'none', report_status: 'upgraded', agreement: 'report_only', percent_total_active_stake: 0.1 });
+    expect(rows.map((r) => r.block_producer_public_key)).toEqual(['A', 'B', 'C']); // by active stake
+  });
+
+  it('marks a producer that signals but reports an old commit as signal-only', () => {
+    const [a] = combineRows([reportRow('A', false, 0.4)], summary);
+    expect(a.agreement).toBe('signal_only');
+  });
+
+  it('sums producers and active stake per agreement bucket', () => {
+    const agg = summarizeAgreement(combineRows([reportRow('A', true, 0.4)], summary));
+    expect(agg.both).toEqual({ producers: 1, active_stake: 0.4 });
+    expect(agg.neither.producers).toBe(1);
+    expect(agg.neither.active_stake).toBeCloseTo(0.25);
+  });
+});
+
+describe('dashboard views', () => {
+  const producers = new Map([['B62qA', bp('B62qA', 0.3, 0.4)]]);
+  const summary = summarizeSignals([block(1, 'B62qA', '4.0.1'), block(2, 'B62qB', null)], producers, '4.0.1', '2026-12-14T10:00:00.000Z');
+
+  it('renders the node-report page alone when signals are off', () => {
+    const html = renderDashboard([], 85, STAKE);
+    expect(html).not.toContain('class="view-switch"');
+    expect(html).toContain('id="stats-table"');
+    expect(html).toContain('Stake Distribution');
+  });
+
+  it('leads with signals in the signals view', () => {
+    const html = renderDashboard([], 85, STAKE, false, viewData('signals', summary));
+    expect(html).toContain('class="view-switch"');
+    expect(html).toMatch(/href="\?view=signals" class="active"/);
+    expect(html).toContain('Active Stake Signalling 4.0.1');
+    expect(html).toContain('Signals 4.0.1');
+    expect(html).toContain('No signal');
+    expect(html).toContain('read from dev.minataur.net');
     expect(html).toContain('last poll 2026-12-14 10:00:00 UTC');
+    expect(html).toContain('id="view-table"');
+    expect(html).not.toContain('id="stats-table"');
+    expect(html).toMatch(/Producers Signalling<\/div>\s*<div class="value">1</);
+  });
+
+  it('keeps the original page in the reports view, with the switcher', () => {
+    const html = renderDashboard([reportRow('B62qA', true, 0.4)], 85, STAKE, false, viewData('reports', summary));
+    expect(html).toMatch(/href="\?view=reports" class="active"/);
+    expect(html).toContain('id="stats-table"');
+    expect(html).toContain('Stake Distribution');
+    expect(html).not.toContain('id="view-table"');
+  });
+
+  it('shows both sources and their agreement in the both view', () => {
+    const html = renderDashboard([reportRow('B62qA', true, 0.4)], 85, STAKE, false, viewData('both', summary, [reportRow('B62qA', true, 0.4)]));
+    expect(html).toContain('On-chain Signal');
+    expect(html).toContain('Node Reports');
+    expect(html).toMatch(/Upgraded by Both<\/div>\s*<div class="value">1</);
+    expect(html).toContain('Not reporting');
+    expect(html).not.toContain('No valid commits are configured');
+  });
+
+  it('explains a zero node-report figure when no valid commits are configured', () => {
+    const html = renderDashboard([], 85, STAKE, false, viewData('both', summary, [], 0));
+    expect(html).toContain('No valid commits are configured');
   });
 
   it('renders dashes and a note when no expected version is set', () => {
-    const html = renderSignalSection(summarizeSignals([block(1, 'B62qA', '4.0.1')], producers, null, null));
+    const noExpected = summarizeSignals([block(1, 'B62qA', '4.0.1')], producers, null, null);
+    const html = renderDashboard([], 85, STAKE, false, viewData('signals', noExpected));
     expect(html).toContain('EXPECTED_PROTOCOL_VERSION is not set');
-    expect(html).toContain('badge-neutral">Signalling');
-    // Per-producer stake still shows; only the "signalling" totals are undefined.
-    expect(html).toContain('40.00%');
-    expect(html).toMatch(/Active Stake Signalling<\/div>\s*<div class="value">&mdash;/);
+    expect(html).toContain('Proposed Protocol Versions');
+    expect(html).toContain('40.00%'); // per-producer stake still shows
+    expect(html).toMatch(/Signalling Active Stake<\/div>\s*<div class="value">&mdash;/);
   });
 
   it('escapes values that came from the network', () => {
-    const html = renderSignalSection(summarizeSignals([block(1, '<script>x', '4.0.1')], new Map(), '4.0.1', null));
-    expect(html).not.toContain('<script>x');
-    expect(html).toContain('&lt;script&gt;x');
-  });
-
-  it('is absent from the dashboard unless signals are passed', () => {
-    const stake = { upgradedActiveStakePercent: 0, totalActiveStakePercent: 0, upgradedTotalStakePercent: 0, lastSync: null };
-    expect(renderDashboard([], 85, stake)).not.toContain('Block Producer Signals');
-    const summary = summarizeSignals([], producers, '4.0.1', null);
-    expect(renderDashboard([], 85, stake, false, summary)).toContain('Block Producer Signals');
+    const evil = summarizeSignals([block(1, '<script>x', '4.0.1')], new Map(), '4.0.1', null);
+    for (const view of ['signals', 'both'] as const) {
+      const html = renderDashboard([], 85, STAKE, false, viewData(view, evil));
+      expect(html).not.toContain('<script>x');
+      expect(html).toContain('&lt;script&gt;x');
+    }
   });
 });
